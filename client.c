@@ -1,31 +1,16 @@
 #include "client.h"
+#include "peer.h"
+#include "udp/udp.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <sys/stat.h>
-#include <netinet/in.h>
 #include <unistd.h>
 
-#define MAX_UDP_ATTEMPTS 3
-#define UDP_TIMEOUT_USEC 500000
-
-// Valida o UID antes de o enviar para o Directory Server.
-static bool is_valid_uid(const char *uid) {
-    if (strlen(uid) != 6) {
-        return false;
-    }
-    for (int i = 0; i < 6; i++) {
-        if (!isdigit((unsigned char)uid[i])) {
-            return false;
-        }
-    }
-    return true;
-}
+#define LIST_RESPONSE_SIZE 1258 // espaco para a resposta do list com 50 nomes e para terminar a string
 
 // Valida a password usada nos comandos que exigem autenticacao.
 static bool is_valid_password(const char *password) {
@@ -61,7 +46,7 @@ static bool is_valid_filename(const char *filename) {
 
 // Converte a resposta LST numa lista legivel para o utilizador.
 static void print_file_list(const char *response) {
-    char list[BUFFER_SIZE];
+    char list[LIST_RESPONSE_SIZE];
     snprintf(list, sizeof(list), "%s", response + 7); // Ignora "RLS OK "
 
     printf("Ficheiros disponiveis:\n");
@@ -72,7 +57,20 @@ static void print_file_list(const char *response) {
     }
 }
 
-static bool configure_address(struct sockaddr_in *address, const ClientState *state) {
+// Valida o UID antes de o enviar para o Directory Server.
+bool is_valid_uid(const char *uid) {
+    if (strlen(uid) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (!isdigit((unsigned char)uid[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool configure_address(struct sockaddr_in *address, const ClientState *state) {
     // A configuracao do endereco ficou separada para ser usada por UDP e TCP.
     memset(address, 0, sizeof(*address));
     address->sin_family = AF_INET;
@@ -86,93 +84,17 @@ static bool configure_address(struct sockaddr_in *address, const ClientState *st
     return true;
 }
 
-static void format_version_date(const char *date, char *formatted_date,
-                                size_t formatted_size) {
-    snprintf(formatted_date, formatted_size, "%c%c/%c%c/%c%c%c%c %c%c:%c%c:%c%c",
-             date[6], date[7], date[4], date[5], date[0], date[1], date[2],
-             date[3], date[9], date[10], date[11], date[12], date[13],
-             date[14]);
-}
-
-static void print_versions(const char *response) {
-    char copy[BUFFER_SIZE];
-    snprintf(copy, sizeof(copy), "%s", response);
-
-    char *save_pointer = NULL;
-    char *token = strtok_r(copy, " \n", &save_pointer);
-    char *status =
-        token != NULL ? strtok_r(NULL, " \n", &save_pointer) : NULL;
-
-    if (status == NULL || strcmp(status, "OK") != 0) {
-        printf("Nao existem versoes disponiveis para este recurso.\n");
-        return;
-    }
-
-    printf("Versoes disponiveis:\n");
-    // Cada versao contem UID, tamanho, label, data e disponibilidade.
-    int version_number = 1;
-    while ((token = strtok_r(NULL, " \n", &save_pointer)) != NULL) {
-        char *uid = token;
-        char *size = strtok_r(NULL, " \n", &save_pointer);
-        char *label = strtok_r(NULL, " \n", &save_pointer);
-        char *date = strtok_r(NULL, " \n", &save_pointer);
-        char *availability = strtok_r(NULL, " \n", &save_pointer);
-
-        char formatted_date[20];
-        format_version_date(date, formatted_date, sizeof(formatted_date));
-
-        if (strcmp(availability, "AVL") == 0) {
-            availability = "Disponivel";
-        } else if (strcmp(availability, "NAV") == 0) {
-            availability = "Indisponivel";
-        }
-
-        printf("\nVersao %d\n", version_number++);
-        printf("  UID: %s\n", uid);
-        printf("  Tamanho: %s bytes\n", size);
-        printf("  Label: %s\n", label);
-        printf("  Data: %s\n", formatted_date);
-        printf("  Disponibilidade: %s\n", availability);
-    }
-}
-
 // Envia o comando UDP e trata a resposta do DS.
 static void send_udp_command(const char *message, ClientState *state) {
-    int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (socket_fd == -1) {
-        perror("Erro a criar socket UDP");
-        return;
-    }
-    // Timeout de tres tentativas de 0.5s.
-    struct timeval timeout = {.tv_sec = 0, .tv_usec = UDP_TIMEOUT_USEC};
-    setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    
-    struct sockaddr_in ds_address;
-    if (!configure_address(&ds_address, state)) {
-        close(socket_fd);
+    struct sockaddr_in address;
+    if (!configure_address(&address, state)) {
         return;
     }
 
-    char response[BUFFER_SIZE]; 
-    int response_length = -1;
-
-    // Reenvia a mensagem ate MAX_UDP_ATTEMPTS (3) vezes.
-    for (int attempt = 0; attempt < MAX_UDP_ATTEMPTS; attempt++) {
-        socklen_t address_length = sizeof(ds_address);
-        sendto(socket_fd, message, strlen(message), 0,
-               (struct sockaddr *)&ds_address, address_length);
-
-        response_length = recvfrom(socket_fd, response, sizeof(response) - 1, 0,
-                                   (struct sockaddr *)&ds_address,
-                                   &address_length);
-        if (response_length > 0) {
-            break;
-        }
-    }
-    // Se nao houver resposta depois das tentativas, considera-se timeout.
+    char response[LIST_RESPONSE_SIZE];
+    ssize_t response_length = udp_request(&address, message, response, sizeof(response) - 1);
     if (response_length <= 0) {
-        printf("Erro: Sem resposta do servidor DS (Timeout).\n");
-        close(socket_fd);
+        puts("Erro: Sem resposta do servidor DS (Timeout).");
         return;
     }
     // Remove o '\n' do final da resposta para nao afetar o printf.
@@ -244,74 +166,6 @@ static void send_udp_command(const char *message, ClientState *state) {
         state->current_uid[0] = '\0';
         state->current_pass[0] = '\0';
     }
-
-    close(socket_fd);
-}
-
-static bool receive_tcp_response(int socket_fd, char *buffer,
-                                 size_t buffer_size) {
-    size_t length = 0;
-
-    while (length + 1 < buffer_size) {
-        ssize_t received =
-            recv(socket_fd, buffer + length, buffer_size - length - 1, 0);
-        if (received == 0) {
-            break;
-        }
-        if (received < 0) {
-            return false;
-        }
-        length += (size_t)received;
-    }
-
-    buffer[length] = '\0';
-    return length > 0;
-}
-
-// O comando versions usa TCP, ao contrario dos comandos UDP anteriores.
-static void handle_versions(const char *filename, ClientState *state) {
-    if (!is_valid_filename(filename)) {
-        printf("Erro: Nome de ficheiro invalido (maximo 24 caracteres).\n");
-        return;
-    }
-
-    int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (socket_fd == -1) {
-        perror("Erro a criar socket TCP");
-        return;
-    }
-
-    struct timeval timeout = {.tv_sec = 0, .tv_usec = UDP_TIMEOUT_USEC};
-    setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-
-    struct sockaddr_in ds_address;
-    if (!configure_address(&ds_address, state) ||
-        connect(socket_fd, (struct sockaddr *)&ds_address,
-                sizeof(ds_address)) == -1) {
-        perror("Erro ao ligar ao DS por TCP");
-        close(socket_fd);
-        return;
-    }
-
-    char message[BUFFER_SIZE];
-    snprintf(message, sizeof(message), "VRS %s\n", filename);
-    if (send(socket_fd, message, strlen(message), 0) < 0) {
-        perror("Erro ao enviar pedido de versoes");
-        close(socket_fd);
-        return;
-    }
-
-    char response[BUFFER_SIZE];
-    if (!receive_tcp_response(socket_fd, response, sizeof(response))) {
-        printf("Erro: Sem resposta do servidor DS (Timeout).\n");
-    } else if (strncmp(response, "RVR", 3) == 0) {
-        print_versions(response);
-    } else {
-        printf("Resposta invalida do DS: %s\n", response);
-    }
-
-    close(socket_fd);
 }
 
 static void handle_login(const char *uid, const char *password,
@@ -502,6 +356,18 @@ void process_command(const char *input, ClientState *state) {
             return;
         }
         handle_versions(arg1, state);
+    } else if (strcmp(command, "where") == 0) {
+        if (parsed != 3) {
+            puts("Erro: Comando where requer filename e UID.");
+            return;
+        }
+        handle_where(arg1, arg2, state);
+    } else if (strcmp(command, "get") == 0) {
+        if (parsed != 2) {
+            puts("Erro: Comando get requer filename.");
+            return;
+        }
+        handle_get(arg1, state);
     } else if (strcmp(command, "exit") == 0) {
         if (state->is_logged_in) {
             printf("Erro: Ainda tens sessao iniciada. Da logout primeiro.\n");

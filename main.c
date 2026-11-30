@@ -1,8 +1,9 @@
+#include "client.h"
+#include "peer.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include "client.h"
 
 int main(int argc, char *argv[]) {
     ClientState state;
@@ -11,6 +12,11 @@ int main(int argc, char *argv[]) {
     client_state_init(&state);
 
     if (!parse_arguments(argc, argv, &state)) {
+        return EXIT_FAILURE;
+    }
+
+    // Inicia o servidor TCP antes de aceitar comandos do utilizador.
+    if (!start_peer_server(state.peer_port)) {
         return EXIT_FAILURE;
     }
 
