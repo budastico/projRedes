@@ -9,26 +9,6 @@
 #include <string.h>
 #include <unistd.h>
 
-static bool ascii_alnum(char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-           (c >= 'A' && c <= 'Z');
-}
-
-bool valid_filename(const char *name) {
-    size_t length = strlen(name);
-    if (length < 5 || length > 24 || name[length - 4] != '.') {
-        return false;
-    }
-    // Valida o nome antes do ponto. A extensao tem sempre tres caracteres.
-    for (size_t i = 0; i < length - 4; i++) {
-        if (!ascii_alnum(name[i]) && name[i] != '-' && name[i] != '_') {
-            return false;
-        }
-    }
-    return ascii_alnum(name[length - 3]) && ascii_alnum(name[length - 2]) &&
-           ascii_alnum(name[length - 1]);
-}
-
 static bool decimal_field(const char *field, size_t digits, size_t *value) {
     size_t length = strlen(field);
     if (length == 0 || length > digits || strspn(field, "0123456789") != length) {
@@ -36,11 +16,6 @@ static bool decimal_field(const char *field, size_t digits, size_t *value) {
     }
     *value = strtoul(field, NULL, 10);
     return true;
-}
-
-static bool valid_port(const char *port) {
-    size_t value;
-    return decimal_field(port, 5, &value) && value > 0 && value <= 65535;
 }
 
 bool parse_file_size(const char *field, size_t *size) {
@@ -117,7 +92,7 @@ static void print_versions(char *response) {
 }
 
 void handle_versions(const char *filename, ClientState *state) {
-    if (!valid_filename(filename)) {
+    if (!is_valid_filename(filename)) {
         puts("Erro: Nome de ficheiro invalido.");
         return;
     }
@@ -182,7 +157,7 @@ static bool send_where_request(const char *message, const ClientState *state,
 }
 
 void handle_where(const char *filename, const char *uid, ClientState *state) {
-    if (!valid_filename(filename) || !is_valid_uid(uid)) {
+    if (!is_valid_filename(filename) || !is_valid_uid(uid)) {
         puts("Erro: Nome de ficheiro ou UID invalido.");
         return;
     }
@@ -206,7 +181,7 @@ void handle_where(const char *filename, const char *uid, ClientState *state) {
     struct sockaddr_in peer = {.sin_family = AF_INET};
     if (strncmp(response, "RWH OK ", 7) != 0 ||
         sscanf(response + 7, "%15[^ ] %5[0-9]%n", ip, port, &consumed) != 2 ||
-        response[7 + consumed] != '\0' || !valid_port(port) ||
+        response[7 + consumed] != '\0' || !is_valid_port(port) ||
         inet_pton(AF_INET, ip, &peer.sin_addr) != 1) {
         puts("O DS rejeitou a pesquisa ou enviou uma localizacao invalida.");
         return;
@@ -221,7 +196,7 @@ void handle_where(const char *filename, const char *uid, ClientState *state) {
 }
 
 void handle_get(const char *filename, ClientState *state) {
-    if (!valid_filename(filename)) {
+    if (!is_valid_filename(filename)) {
         puts("Erro: Nome de ficheiro invalido.");
     } else if (strcmp(filename, state->selected_filename) != 0) {
         printf("Localiza primeiro um peer com where %s UID.\n", filename);

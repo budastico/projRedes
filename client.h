@@ -22,6 +22,8 @@ typedef struct {
 } ClientState;
 
 bool is_valid_uid(const char *uid);
+bool is_valid_filename(const char *filename);
+bool is_valid_port(const char *port);
 bool configure_address(struct sockaddr_in *address, const ClientState *state);
 
 void client_state_init(ClientState *state);

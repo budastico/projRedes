@@ -25,23 +25,34 @@ static bool is_valid_password(const char *password) {
     return true;
 }
 
-// Verifica o nome local antes de publicar ou pedir um recurso.
-static bool is_valid_filename(const char *filename) {
+// Aceita nomes com ate 24 caracteres e extensao .txt ou .pdf.
+bool is_valid_filename(const char *filename) {
     size_t length = strlen(filename);
-
-    if (length == 0 || length > 24) {
+    if (length < 5 || length > 24) {
         return false;
     }
 
-    for (size_t i = 0; i < length; i++) {
-        unsigned char character = (unsigned char)filename[i];
-        if (!isalnum(character) && character != '+' && character != '-' &&
-            character != '_' && character != '.') {
+    const char *extension = filename + length - 4;
+    if (strcmp(extension, ".txt") != 0 && strcmp(extension, ".pdf") != 0) {
+        return false;
+    }
+
+    for (const char *c = filename; c < extension; c++) {
+        if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') {
             return false;
         }
     }
 
     return true;
+}
+
+bool is_valid_port(const char *port) {
+    if (*port == '\0' || port[strspn(port, "0123456789")] != '\0') {
+        return false;
+    }
+
+    unsigned long number = strtoul(port, NULL, 10);
+    return number >= 1 && number <= 65535;
 }
 
 // Converte a resposta LST numa lista legivel para o utilizador.
@@ -221,7 +232,7 @@ static void handle_publish(const char *filename, const char *label,
         return;
     }
     if (!is_valid_filename(filename)) {
-        printf("Erro: Nome de ficheiro invalido (maximo 24 caracteres).\n");
+        printf("Erro: Nome de ficheiro invalido. Usa .txt ou .pdf (maximo 24 caracteres).\n");
         return;
     }
 
@@ -249,7 +260,7 @@ static void handle_remove(const char *filename, ClientState *state) {
         return;
     }
     if (!is_valid_filename(filename)) {
-        printf("Erro: Nome de ficheiro invalido (maximo 24 caracteres).\n");
+        printf("Erro: Nome de ficheiro invalido. Usa .txt ou .pdf (maximo 24 caracteres).\n");
         return;
     }
 
@@ -282,7 +293,12 @@ bool parse_arguments(int argc, char *argv[], ClientState *state) {
     while ((option = getopt(argc, argv, "m:n:p:")) != -1) {
         switch (option) {
             case 'm':
-                snprintf(state->peer_port, sizeof(state->peer_port), "%s", optarg);
+                if (!is_valid_port(optarg)) {
+                    fprintf(stderr, "Erro: A porta do peer deve ser um inteiro entre 1 e 65535.\n");
+                    return false;
+                }
+                snprintf(state->peer_port, sizeof(state->peer_port), "%lu",
+                         strtoul(optarg, NULL, 10));
                 has_peer_port = true;
                 break;
             case 'n':

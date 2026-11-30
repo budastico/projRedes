@@ -27,7 +27,7 @@ static void serve_file(FILE *request) {
     }
     *newline = '\0';
     const char *name = line + 4;
-    if (!valid_filename(name)) {
+    if (!is_valid_filename(name)) {
         send_all(fd, "RGT ERR\n", 8);
         return;
     }
