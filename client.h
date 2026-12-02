@@ -12,8 +12,7 @@
 
 typedef struct {
     bool is_logged_in;
-    struct sockaddr_in selected_peer;
-    char selected_filename[25];
+    struct VersionList *version_lists; // Listas de versoes tratadas pelo peer.c
     char current_uid[7];
     char current_pass[9];
     char peer_port[6];
@@ -23,11 +22,12 @@ typedef struct {
 
 bool is_valid_uid(const char *uid);
 bool is_valid_filename(const char *filename);
+bool is_valid_label(const char *label);
 bool is_valid_port(const char *port);
 bool configure_address(struct sockaddr_in *address, const ClientState *state);
 
 void client_state_init(ClientState *state);
 bool parse_arguments(int argc, char *argv[], ClientState *state);
-void process_command(const char *input, ClientState *state);
+void process_command(char *input, ClientState *state);
 
 #endif

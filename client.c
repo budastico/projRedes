@@ -25,25 +25,26 @@ static bool is_valid_password(const char *password) {
     return true;
 }
 
-// Aceita nomes com ate 24 caracteres e extensao .txt ou .pdf.
+#define ASCII_ALNUM "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+bool is_valid_label(const char *label) {
+    size_t length = strlen(label);
+    return length >= 1 && length <= 20 && strspn(label, ASCII_ALNUM "-_") == length;
+}
+
+// Aceita nomes com ate 24 caracteres e extensao de tres caracteres alfanumericos.
 bool is_valid_filename(const char *filename) {
     size_t length = strlen(filename);
     if (length < 5 || length > 24) {
         return false;
     }
 
+    // A partir do fim, recua tres caracteres da extensao e mais um para o ponto.
+    // O strspn conta quantos caracteres permitidos encontra seguidos.
     const char *extension = filename + length - 4;
-    if (strcmp(extension, ".txt") != 0 && strcmp(extension, ".pdf") != 0) {
-        return false;
-    }
-
-    for (const char *c = filename; c < extension; c++) {
-        if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') {
-            return false;
-        }
-    }
-
-    return true;
+    return *extension == '.' &&
+           strspn(extension + 1, ASCII_ALNUM) == 3 &&
+           strspn(filename, ASCII_ALNUM "-_") == (size_t)(extension - filename);
 }
 
 bool is_valid_port(const char *port) {
@@ -55,17 +56,32 @@ bool is_valid_port(const char *port) {
     return number >= 1 && number <= 65535;
 }
 
-// Converte a resposta LST numa lista legivel para o utilizador.
-static void print_file_list(const char *response) {
-    char list[LIST_RESPONSE_SIZE];
-    snprintf(list, sizeof(list), "%s", response + 7); // Ignora "RLS OK "
-
-    printf("Ficheiros disponiveis:\n");
-    char *filename = strtok(list, " ");  // dividir string em partes
-    while (filename != NULL) {
-        printf("- %s\n", filename);
-        filename = strtok(NULL, " ");
+// Valida a lista inteira antes de mostrar qualquer nome.
+static bool print_file_list(char *list) {
+    // Cada nome fica na propria resposta. Trocamos os espacos por '\0' e
+    // guardamos ponteiros para o inicio dos nomes, sem fazer copias.
+    const char *names[50];
+    size_t count = 0;
+    for (char *name = list; ; ) {
+        char *space = strchr(name, ' ');
+        if (space != NULL) {
+            *space = '\0';
+        }
+        if (count == sizeof(names) / sizeof(names[0]) || !is_valid_filename(name)) {
+            return false;
+        }
+        names[count++] = name;
+        if (space == NULL) {
+            break;
+        }
+        name = space + 1;
     }
+
+    puts("Ficheiros disponiveis:");
+    for (size_t i = 0; i < count; i++) {
+        printf("- %s\n", names[i]);
+    }
+    return true;
 }
 
 // Valida o UID antes de o enviar para o Directory Server.
@@ -85,6 +101,7 @@ bool configure_address(struct sockaddr_in *address, const ClientState *state) {
     // A configuracao do endereco ficou separada para ser usada por UDP e TCP.
     memset(address, 0, sizeof(*address));
     address->sin_family = AF_INET;
+    // O htons coloca os bytes da porta na ordem usada na rede.
     address->sin_port = htons((uint16_t)atoi(state->ds_port));
 
     if (inet_pton(AF_INET, state->ds_ip, &address->sin_addr) != 1) {
@@ -95,88 +112,71 @@ bool configure_address(struct sockaddr_in *address, const ClientState *state) {
     return true;
 }
 
-// Envia o comando UDP e trata a resposta do DS.
-static void send_udp_command(const char *message, ClientState *state) {
-    struct sockaddr_in address;
-    if (!configure_address(&address, state)) {
-        return;
-    }
+// Confirma o tipo e o estado da resposta antes de mexer na sessao.
+// O retorno true serve ao login para saber quando pode guardar as credenciais.
+static bool send_udp_command(const char *message, const char *expected, ClientState *state) {
+    static const struct {
+        const char *response;
+        const char *description;
+        bool clear_session;
+    } replies[] = {
+        {"RLI OK", "Login bem-sucedido.", false},
+        {"RLI REG", "Registado com sucesso.", false},
+        {"RLI NOK", "Password incorreta.", false},
+        {"RLO OK", "Logout bem-sucedido.", true},
+        {"RLO NLG", "Nao tens sessao iniciada.", true},
+        {"RLO UNR", "O utilizador ja nao esta registado.", true},
+        {"RLO WRP", "Password incorreta.", false},
+        {"RUR OK", "Registo cancelado com sucesso.", true},
+        {"RUR NOK", "Nao tens sessao iniciada.", true},
+        {"RUR UNR", "O utilizador ja nao esta registado.", true},
+        {"RUR WRP", "Password incorreta.", false},
+        {"RPB OK", "Ficheiro publicado com sucesso.", false},
+        {"RPB NLG", "Erro: Nao tens sessao iniciada.", true},
+        {"RPB UNR", "Erro: O utilizador ja nao esta registado.", true},
+        {"RPB WRP", "Erro: Password incorreta.", false},
+        {"RPB NOK", "Erro: Nao foi possivel publicar o ficheiro.", false},
+        {"RRM OK", "Ficheiro removido com sucesso.", false},
+        {"RRM NLG", "Erro: Nao tens sessao iniciada.", true},
+        {"RRM UNR", "Erro: O utilizador ja nao esta registado.", true},
+        {"RRM WRP", "Erro: Password incorreta.", false},
+        {"RRM NOK", "Erro: O ficheiro nao esta publicado por este utilizador.", false},
+        {"RLS NOK", "Nao existem ficheiros publicados.", false}
+    };
 
     char response[LIST_RESPONSE_SIZE];
-    ssize_t response_length = udp_request(&address, message, response, sizeof(response) - 1);
-    if (response_length <= 0) {
-        puts("Erro: Sem resposta do servidor DS (Timeout).");
-        return;
+    struct sockaddr_in address;
+    if (!configure_address(&address, state) ||
+        !request_ds_udp(&address, message, response, sizeof(response))) {
+        return false;
     }
-    // Remove o '\n' do final da resposta para nao afetar o printf.
-    response[response_length] = '\0';
-    if (response[response_length - 1] == '\n') {
-        response[response_length - 1] = '\0';
+    if (strcmp(response, "ERR") == 0) {
+        puts("O DS rejeitou o pedido.");
+        return false;
     }
-
-    if (strncmp(response, "RLI", 3) == 0) {
-        if (strncmp(response + 4, "OK", 2) == 0) {
-            printf("Login bem-sucedido.\n");
-        } else if (strncmp(response + 4, "REG", 3) == 0) {
-            printf("Registado com sucesso.\n");
-        } else if (strncmp(response + 4, "NOK", 3) == 0) {
-            printf("Password incorreta.\n");
+    // O prefixo identifica o pedido. O estado tem de corresponder por inteiro.
+    if (strncmp(response, expected, 3) == 0) {
+        if (strcmp(response + 3, " ERR") == 0) {
+            puts("O DS rejeitou o pedido.");
+            return false;
         }
-    } else if (strncmp(response, "RLO", 3) == 0) {
-        if (strncmp(response + 4, "OK", 2) == 0) {
-            printf("Logout bem-sucedido.\n");
-        } else if (strncmp(response + 4, "NLG", 3) == 0) {
-            printf("Nao tens sessao iniciada.\n");
-        } else if (strncmp(response + 4, "WRP", 3) == 0) {
-            printf("Password incorreta.\n");
+        for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); i++) {
+            if (strcmp(response, replies[i].response) == 0) {
+                puts(replies[i].description);
+                if (replies[i].clear_session) {
+                    state->is_logged_in = false;
+                    state->current_uid[0] = '\0';
+                    state->current_pass[0] = '\0';
+                }
+                return strcmp(response, "RLI OK") == 0 || strcmp(response, "RLI REG") == 0;
+            }
         }
-    } else if (strncmp(response, "RUR", 3) == 0) {
-        if (strncmp(response + 4, "OK", 2) == 0) {
-            printf("Registo cancelado com sucesso.\n");
-        } else if (strncmp(response + 4, "NOK", 3) == 0) {
-            printf("Nao tens sessao iniciada.\n");
-        } else if (strncmp(response + 4, "WRP", 3) == 0) {
-            printf("Password incorreta.\n");
+        if (strncmp(response, "RLS OK ", 7) == 0 && print_file_list(response + 7)) {
+            return false;
         }
-    } else if (strncmp(response, "RPB", 3) == 0) {
-        if (strncmp(response + 4, "OK", 2) == 0) {
-            printf("Ficheiro publicado com sucesso.\n");
-        } else if (strncmp(response + 4, "NLG", 3) == 0) {
-            printf("Erro: Nao tens sessao iniciada.\n");
-        } else if (strncmp(response + 4, "WRP", 3) == 0) {
-            printf("Erro: Password incorreta.\n");
-        } else {
-            printf("Erro: Nao foi possivel publicar o ficheiro.\n");
-        }
-    } else if (strncmp(response, "RRM", 3) == 0) {
-        if (strncmp(response + 4, "OK", 2) == 0) {
-            printf("Ficheiro removido com sucesso.\n");
-        } else if (strncmp(response + 4, "NLG", 3) == 0) {
-            printf("Erro: Nao tens sessao iniciada.\n");
-        } else if (strncmp(response + 4, "WRP", 3) == 0) {
-            printf("Erro: Password incorreta.\n");
-        } else if (strncmp(response + 4, "NOK", 3) == 0) {
-            printf("Erro: O ficheiro não está publicado por este utilizador.\n");
-        } else {
-            printf("Erro: Nao foi possivel remover o ficheiro.\n");
-        }
-    } else if (strncmp(response, "RLS OK", 6) == 0) {
-        print_file_list(response);
-    } else if (strncmp(response, "RLS NOK", 7) == 0) {
-        printf("Nao existem ficheiros publicados.\n");
-    } else {
-        printf("Resposta desconhecida do DS: %s\n", response);
     }
-
-    if (strncmp(response, "RLI OK", 6) == 0 ||
-        strncmp(response, "RLI REG", 7) == 0) {
-        state->is_logged_in = true;
-    } else if (strncmp(response, "RLO OK", 6) == 0 ||
-               strncmp(response, "RUR OK", 6) == 0) {
-        state->is_logged_in = false;
-        state->current_uid[0] = '\0';
-        state->current_pass[0] = '\0';
-    }
+    puts("Resposta invalida do DS.");
+    return false;
 }
 
 static void handle_login(const char *uid, const char *password,
@@ -190,13 +190,15 @@ static void handle_login(const char *uid, const char *password,
         return;
     }
 
-    // Guarda temporariamente as credenciais para logout e unregister.
     char message[BUFFER_SIZE];
     snprintf(message, sizeof(message), "LIN %s %s %s\n",
              uid, password, state->peer_port);
-    snprintf(state->current_uid, sizeof(state->current_uid), "%s", uid);
-    snprintf(state->current_pass, sizeof(state->current_pass), "%s", password);
-    send_udp_command(message, state);
+    // Guardamos o UID e a password depois de o DS confirmar o login ou o registo.
+    if (send_udp_command(message, "RLI", state)) {
+        snprintf(state->current_uid, sizeof(state->current_uid), "%s", uid);
+        snprintf(state->current_pass, sizeof(state->current_pass), "%s", password);
+        state->is_logged_in = true;
+    }
 }
 
 static void handle_logout(ClientState *state) {
@@ -209,7 +211,7 @@ static void handle_logout(ClientState *state) {
     char message[BUFFER_SIZE];
     snprintf(message, sizeof(message), "LOU %s %s\n",
              state->current_uid, state->current_pass);
-    send_udp_command(message, state);
+    send_udp_command(message, "RLO", state);
 }
 
 static void handle_unregister(ClientState *state) {
@@ -222,7 +224,7 @@ static void handle_unregister(ClientState *state) {
     char message[BUFFER_SIZE];
     snprintf(message, sizeof(message), "UNR %s %s\n",
              state->current_uid, state->current_pass);
-    send_udp_command(message, state);
+    send_udp_command(message, "RUR", state);
 }
 
 static void handle_publish(const char *filename, const char *label,
@@ -232,7 +234,12 @@ static void handle_publish(const char *filename, const char *label,
         return;
     }
     if (!is_valid_filename(filename)) {
-        printf("Erro: Nome de ficheiro invalido. Usa .txt ou .pdf (maximo 24 caracteres).\n");
+        printf("Erro: Nome de ficheiro invalido. Usa uma extensao de 3 caracteres alfanumericos (maximo 24 caracteres no nome completo).\n");
+        return;
+    }
+
+    if (!is_valid_label(label)) {
+        puts("Erro: Etiqueta invalida. Usa 1 a 20 letras, digitos, hifens ou underscores.");
         return;
     }
 
@@ -242,7 +249,7 @@ static void handle_publish(const char *filename, const char *label,
         printf("Erro: O ficheiro nao existe ou nao e valido.\n");
         return;
     }
-    if (file_info.st_size > 10000000) {
+    if (file_info.st_size > MAX_FILE_SIZE) {
         printf("Erro: O ficheiro nao pode exceder 10 MB.\n");
         return;
     }
@@ -251,7 +258,7 @@ static void handle_publish(const char *filename, const char *label,
     snprintf(message, sizeof(message), "PUB %s %s %s %lld %s\n",
              state->current_uid, state->current_pass, filename,
              (long long)file_info.st_size, label);
-    send_udp_command(message, state);
+    send_udp_command(message, "RPB", state);
 }
 
 static void handle_remove(const char *filename, ClientState *state) {
@@ -260,26 +267,25 @@ static void handle_remove(const char *filename, ClientState *state) {
         return;
     }
     if (!is_valid_filename(filename)) {
-        printf("Erro: Nome de ficheiro invalido. Usa .txt ou .pdf (maximo 24 caracteres).\n");
+        printf("Erro: Nome de ficheiro invalido. Usa uma extensao de 3 caracteres alfanumericos (maximo 24 caracteres no nome completo).\n");
         return;
     }
 
     char message[BUFFER_SIZE];
     snprintf(message, sizeof(message), "REM %s %s %s\n",
              state->current_uid, state->current_pass, filename);
-    send_udp_command(message, state);
+    send_udp_command(message, "RRM", state);
 }
 
 static void handle_list(ClientState *state) {
     // O list nao exige login e apenas pede os nomes conhecidos pelo DS.
-    (void)state;
-    send_udp_command("LST\n", state);
+    send_udp_command("LST\n", "RLS", state);
 }
 
 // Inicialização
 void client_state_init(ClientState *state) {
     // Inicializa o estado e aplica os valores por defeito do enunciado.
-    memset(state, 0, sizeof(*state)); // preencher com 0s todos os bytes da estrutura
+    memset(state, 0, sizeof(*state));
     snprintf(state->ds_ip, sizeof(state->ds_ip), "%s", DEFAULT_DS_IP);
     snprintf(state->ds_port, sizeof(state->ds_port), "%s", DEFAULT_DS_PORT);
 }
@@ -290,6 +296,8 @@ bool parse_arguments(int argc, char *argv[], ClientState *state) {
     int option;
     bool has_peer_port = false;
 
+    // Os dois pontos a seguir a cada letra dizem ao getopt que a opcao
+    // precisa de um valor. Esse valor fica em optarg.
     while ((option = getopt(argc, argv, "m:n:p:")) != -1) {
         switch (option) {
             case 'm':
@@ -301,11 +309,22 @@ bool parse_arguments(int argc, char *argv[], ClientState *state) {
                          strtoul(optarg, NULL, 10));
                 has_peer_port = true;
                 break;
-            case 'n':
+            case 'n': {
+                struct in_addr address;
+                if (inet_pton(AF_INET, optarg, &address) != 1) {
+                    fprintf(stderr, "Erro: O endereco do DS deve ser um IPv4 valido.\n");
+                    return false;
+                }
                 snprintf(state->ds_ip, sizeof(state->ds_ip), "%s", optarg);
                 break;
+            }
             case 'p':
-                snprintf(state->ds_port, sizeof(state->ds_port), "%s", optarg);
+                if (!is_valid_port(optarg)) {
+                    fprintf(stderr, "Erro: A porta do DS deve ser um inteiro entre 1 e 65535.\n");
+                    return false;
+                }
+                snprintf(state->ds_port, sizeof(state->ds_port), "%lu",
+                         strtoul(optarg, NULL, 10));
                 break;
             default:
                 fprintf(stderr, "Uso: %s -m peerport [-n DSIP] [-p DSport]\n",
@@ -322,17 +341,23 @@ bool parse_arguments(int argc, char *argv[], ClientState *state) {
     return true;
 }
 
-void process_command(const char *input, ClientState *state) {
-    char command[16] = {0};
-    char arg1[32] = {0};
-    char arg2[32] = {0};
-    int parsed = sscanf(input, "%15s %31s %31s", command, arg1, arg2);
-
-    // Antes o main tratava os comandos diretamente; agora esta funcao
-    // separa o texto e encaminha cada comando para o respetivo handler.
-    if (parsed <= 0) {
+// Separa a linha e chama a funcao que trata do comando.
+void process_command(char *input, ClientState *state) {
+    // O strtok_r altera a linha e guarda em rest o ponto onde ficou.
+    // Nas chamadas seguintes, NULL faz a leitura continuar a partir dai.
+    const char *whitespace = " \t\r\n\v\f";
+    char *rest;
+    char *command = strtok_r(input, whitespace, &rest);
+    if (command == NULL) {
         return;
     }
+    char *arg1 = strtok_r(NULL, whitespace, &rest);
+    char *arg2 = strtok_r(NULL, whitespace, &rest);
+    if (strtok_r(NULL, whitespace, &rest) != NULL) {
+        puts("Erro: Demasiados argumentos.");
+        return;
+    }
+    int parsed = 1 + (arg1 != NULL) + (arg2 != NULL);
 
     if (strcmp(command, "login") == 0) {
         if (state->is_logged_in) {
@@ -345,8 +370,16 @@ void process_command(const char *input, ClientState *state) {
         }
         handle_login(arg1, arg2, state);
     } else if (strcmp(command, "logout") == 0) {
+        if (parsed != 1) {
+            puts("Erro: Comando logout nao requer argumentos.");
+            return;
+        }
         handle_logout(state);
     } else if (strcmp(command, "unregister") == 0) {
+        if (parsed != 1) {
+            puts("Erro: Comando unregister nao requer argumentos.");
+            return;
+        }
         handle_unregister(state);
     } else if (strcmp(command, "publish") == 0) {
         if (parsed != 3) {
@@ -372,12 +405,6 @@ void process_command(const char *input, ClientState *state) {
             return;
         }
         handle_versions(arg1, state);
-    } else if (strcmp(command, "where") == 0) {
-        if (parsed != 3) {
-            puts("Erro: Comando where requer filename e UID.");
-            return;
-        }
-        handle_where(arg1, arg2, state);
     } else if (strcmp(command, "get") == 0) {
         if (parsed != 2) {
             puts("Erro: Comando get requer filename.");
@@ -385,10 +412,15 @@ void process_command(const char *input, ClientState *state) {
         }
         handle_get(arg1, state);
     } else if (strcmp(command, "exit") == 0) {
+        if (parsed != 1) {
+            puts("Erro: Comando exit nao requer argumentos.");
+            return;
+        }
         if (state->is_logged_in) {
             printf("Erro: Ainda tens sessao iniciada. Da logout primeiro.\n");
         } else {
             printf("A sair...\n");
+            clear_versions(state);
             exit(EXIT_SUCCESS);
         }
     } else {

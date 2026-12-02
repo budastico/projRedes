@@ -15,7 +15,7 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    // Inicia o servidor TCP antes de aceitar comandos do utilizador.
+    // Lanca o servidor TCP numa thread para poder atender peers enquanto lemos comandos.
     if (!start_peer_server(state.peer_port)) {
         return EXIT_FAILURE;
     }
@@ -25,13 +25,23 @@ int main(int argc, char *argv[]) {
 
     while (true) {
         printf("> ");
-        if (fgets(input, sizeof(input), stdin) == NULL) {    // lê 1 linha do teclado e guarda-a em input
+        if (fgets(input, sizeof(input), stdin) == NULL) {
             break;
         }
 
-        input[strcspn(input, "\n")] = '\0';  // substitui \n por '\0'
-        process_command(input, &state);   // analisa comando escrito pelo utilizador e escolhe a operação correspondente
+        // Se a linha nao couber no buffer, deita fora o resto ate ao Enter.
+        // Assim a proxima leitura ja comeca no comando seguinte.
+        if (strchr(input, '\n') == NULL && !feof(stdin)) {
+            int character;
+            do {
+                character = getchar();
+            } while (character != '\n' && character != EOF);
+            puts("Erro: Linha demasiado longa.");
+            continue;
+        }
+        process_command(input, &state);
     }
 
+    clear_versions(&state);
     return EXIT_SUCCESS;
 }

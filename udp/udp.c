@@ -1,5 +1,6 @@
 #include "udp.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -17,35 +18,9 @@ static int open_udp_socket(void) {
     return fd;
 }
 
-ssize_t udp_request(const struct sockaddr_in *address, const char *message,
-                    char *response, size_t capacity) {
-    int socket_fd = open_udp_socket();
-    if (socket_fd < 0) {
-        return -1;
-    }
-    struct sockaddr_in ds_address = *address;
-
-    ssize_t response_length = -1;
-
-    // Reenvia a mensagem ate MAX_UDP_ATTEMPTS (3) vezes.
-    for (int attempt = 0; attempt < MAX_UDP_ATTEMPTS; attempt++) {
-        socklen_t address_length = sizeof(ds_address);
-        sendto(socket_fd, message, strlen(message), 0,
-               (struct sockaddr *)&ds_address, address_length);
-
-        response_length = recvfrom(socket_fd, response, capacity, 0,
-                                   (struct sockaddr *)&ds_address,
-                                   &address_length);
-        if (response_length > 0) {
-            break;
-        }
-    }
-    close(socket_fd);
-    return response_length;
-}
-
-// O socket ligado so recebe datagramas do endereco indicado.
-ssize_t udp_request_from_server(const struct sockaddr_in *address, const char *message,
+// Em UDP, o connect fixa o IP e a porta do DS. Depois podemos usar send e recv,
+// e o socket so aceita datagramas vindos desse endereco.
+static ssize_t udp_request_from_server(const struct sockaddr_in *address, const char *message,
                                char *response, size_t capacity) {
     int fd = open_udp_socket();
     if (fd < 0) {
@@ -59,6 +34,7 @@ ssize_t udp_request_from_server(const struct sockaddr_in *address, const char *m
     ssize_t length = -1;
     for (int attempt = 0; attempt < MAX_UDP_ATTEMPTS; attempt++) {
         if (send(fd, message, strlen(message), 0) >= 0) {
+            // O MSG_TRUNC devolve o tamanho real, mesmo se o datagrama nao couber.
             length = recv(fd, response, capacity, MSG_TRUNC);
             if (length >= 0) {
                 break;
@@ -67,4 +43,25 @@ ssize_t udp_request_from_server(const struct sockaddr_in *address, const char *m
     }
     close(fd);
     return length;
+}
+
+
+// Recebe um datagrama inteiro do DS e valida o fim da linha.
+bool request_ds_udp(const struct sockaddr_in *address, const char *message,
+                    char *response, size_t capacity) {
+    ssize_t length = udp_request_from_server(address, message, response, capacity);
+    if (length < 0) {
+        puts("Erro: Sem resposta do servidor DS.");
+        return false;
+    }
+    if (length == 0 || (size_t)length > capacity ||
+        response[length - 1] != '\n' ||
+        memchr(response, '\0', (size_t)length) != NULL ||
+        memchr(response, '\n', (size_t)length - 1) != NULL) {
+        puts("Resposta invalida do DS.");
+        return false;
+    }
+    // Reaproveita o lugar do '\n' para terminar a string usada no cliente.
+    response[length - 1] = '\0';
+    return true;
 }

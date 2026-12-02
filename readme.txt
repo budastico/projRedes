@@ -3,16 +3,17 @@ NetBoX
 Compila com make e arranca com ./user -m 60000.
 Podes mudar o endereço e a porta do Directory Server com -n e -p.
 
-Para testar, coloca teste.txt na pasta atual e escreve no programa:
+Para testar, usa o ficheiro testficheiro.txt fornecido na pasta do projeto e escreve no programa:
 
     login UID PASSWORD
-    publish teste.txt teste
+    publish testficheiro.txt teste
 
 Abre outra instância do user noutra pasta, com -m 60001, e escreve:
 
-    versions teste.txt
-    where teste.txt UID
-    get teste.txt
+    versions testficheiro.txt
+    get testficheiro.txt
 
-Usa no where o UID de quem publicou o ficheiro. A cópia fica na pasta
-da segunda instância. No fim, faz logout na primeira e exit nas duas.
+Se houver várias versões, o get pede o UID que aparece na versão que
+queres descarregar. O programa localiza esse peer junto do DS e guarda
+a cópia na pasta da segunda instância. No fim, faz logout na primeira
+e exit nas duas.

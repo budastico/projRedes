@@ -5,14 +5,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define MAX_PEER_TRANSFERS 4
+static sem_t transfer_slots;
+
 static void serve_file(FILE *request) {
-    // Le a linha GET e usa o mesmo socket para enviar a resposta.
+    // O fileno devolve o descritor do socket para responder com send_all.
     int fd = fileno(request);
     char line[30];
     if (fgets(line, sizeof(line), request) == NULL ||
@@ -32,7 +36,8 @@ static void serve_file(FILE *request) {
         return;
     }
 
-    // Abre o ficheiro local e confirma que pode ser transferido.
+    // O_NOFOLLOW recusa links simbolicos. O_NONBLOCK evita ficar preso no
+    // open se o nome for de um pipe. O fstat confirma o tipo do ficheiro aberto.
     int file = open(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     struct stat info;
     if (file < 0 || fstat(file, &info) != 0 || !S_ISREG(info.st_mode) ||
@@ -70,34 +75,74 @@ static void serve_file(FILE *request) {
     close(file);
 }
 
+// Cada thread trata um pedido, fecha a ligacao e devolve a vaga ao semaforo.
+static void *serve_peer(void *argument) {
+    int fd = *(int *)argument;
+    free(argument);
+    FILE *request = fdopen(fd, "r");
+    if (request == NULL) {
+        close(fd);
+    } else {
+        serve_file(request);
+        fclose(request);
+    }
+    sem_post(&transfer_slots);
+    return NULL;
+}
+
 static void *accept_peers(void *argument) {
-    // Cada ligacao serve um pedido. Depois volta a esperar por outro peer.
     int listener = *(int *)argument;
     for (;;) {
+        // O semaforo so deixa aceitar outra ligacao quando ha uma vaga livre.
+        if (sem_wait(&transfer_slots) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("Erro ao aguardar por uma vaga de transferencia");
+            break;
+        }
         int fd = accept_tcp(listener);
         if (fd < 0) {
-            if (errno != EINTR) {
+            int accept_error = errno;
+            sem_post(&transfer_slots);
+            if (accept_error != EINTR) {
+                errno = accept_error;
                 perror("Erro ao aceitar ligacao de um peer");
                 sleep(1);
             }
             continue;
         }
-        FILE *request = fdopen(fd, "r");
-        if (request == NULL) {
-            close(fd);
-            continue;
+        // A thread recebe uma copia do descritor que continua valida depois
+        // desta volta do ciclo. A propria thread liberta-a quando a le.
+        int *connection = malloc(sizeof(*connection));
+        if (connection != NULL) {
+            *connection = fd;
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, serve_peer, connection) == 0) {
+                // A thread liberta os seus recursos ao terminar, sem pthread_join.
+                pthread_detach(thread);
+                continue;
+            }
+            free(connection);
         }
-        serve_file(request);
-        fclose(request);
+        close(fd);
+        sem_post(&transfer_slots);
     }
+    close(listener);
     return NULL;
 }
 
 bool start_peer_server(const char *port) {
+    // O descritor tem de continuar acessivel a thread depois de a funcao sair.
     static int listener;
     listener = listen_tcp((unsigned short)atoi(port));
     if (listener < 0) {
         perror("Erro ao iniciar servidor TCP de peer");
+        return false;
+    }
+    if (sem_init(&transfer_slots, 0, MAX_PEER_TRANSFERS) != 0) {
+        perror("Erro ao configurar o limite de transferencias");
+        close(listener);
         return false;
     }
 
@@ -106,6 +151,7 @@ bool start_peer_server(const char *port) {
     int error = pthread_create(&thread, NULL, accept_peers, &listener);
     if (error != 0) {
         fprintf(stderr, "Erro ao iniciar servidor TCP de peer: %s\n", strerror(error));
+        sem_destroy(&transfer_slots);
         close(listener);
         return false;
     }
@@ -116,6 +162,7 @@ bool start_peer_server(const char *port) {
 static bool store_file(FILE *stream, const char *name, size_t remaining) {
     // So substitui o destino depois de receber o ficheiro completo.
     char temporary[] = ".netbox-XXXXXX";
+    // O mkstemp troca os X por um sufixo unico e abre o ficheiro temporario.
     int fd = mkstemp(temporary);
     if (fd < 0) {
         return false;
@@ -139,6 +186,7 @@ static bool store_file(FILE *stream, const char *name, size_t remaining) {
         }
         remaining -= chunk;
     }
+    // Depois dos bytes do ficheiro ainda tem de chegar o '\n' do protocolo.
     if (success && fgetc(stream) != '\n') {
         success = false;
     }
@@ -176,6 +224,8 @@ bool download_file(const struct sockaddr_in *address, const char *name) {
     // Envia o pedido GET e le o inicio da resposta antes dos dados binarios.
     char request[32];
     int length = snprintf(request, sizeof(request), "GET %s\n", name);
+    // O fgets le ate sete caracteres aqui. Assim fica no inicio do tamanho
+    // em RGT OK e deixa o '\n' por ler em RGT NOK ou RGT ERR.
     char header[8];
     char size_field[9];
     size_t digits = 0;
@@ -183,12 +233,19 @@ bool download_file(const struct sockaddr_in *address, const char *name) {
     bool success = false;
     if (!send_all(fd, request, (size_t)length) || fgets(header, sizeof(header), stream) == NULL) {
         puts("Erro de comunicacao com o peer.");
-    } else if (strcmp(header, "RGT NOK") == 0 && fgetc(stream) == '\n') {
-        puts("O ficheiro nao esta disponivel no peer.");
-    } else if (strcmp(header, "RGT ERR") == 0 || strcmp(header, "ERR\n") == 0) {
+    } else if (strcmp(header, "RGT NOK") == 0 || strcmp(header, "RGT ERR") == 0) {
+        if (fgetc(stream) != '\n') {
+            puts("Resposta invalida do peer.");
+        } else if (strcmp(header, "RGT NOK") == 0) {
+            puts("O ficheiro nao esta disponivel no peer.");
+        } else {
+            puts("O peer rejeitou o pedido.");
+        }
+    } else if (strcmp(header, "ERR\n") == 0) {
         puts("O peer rejeitou o pedido.");
     } else if (strcmp(header, "RGT OK ") == 0) {
         // O primeiro espaco depois do tamanho marca o inicio do ficheiro.
+        // O fgetc devolve int para distinguir todos os bytes de EOF.
         int character = fgetc(stream);
         while (character >= '0' && character <= '9' && digits < sizeof(size_field) - 1) {
             size_field[digits++] = (char)character;

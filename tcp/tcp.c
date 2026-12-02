@@ -5,6 +5,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+// Aplica limites de espera ao ler e escrever no socket.
 static void set_timeouts(int fd) {
     struct timeval timeout = {.tv_sec = 5};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -30,6 +31,7 @@ bool send_all(int fd, const void *data, size_t length) {
     // Uma chamada a send pode enviar so parte dos dados.
     const char *bytes = data;
     while (length > 0) {
+        // Se o peer tiver fechado a ligacao, trata o erro do send sem SIGPIPE.
         ssize_t written = send(fd, bytes, length, MSG_NOSIGNAL);
         if (written < 0 && errno == EINTR) {
             continue;
@@ -37,6 +39,7 @@ bool send_all(int fd, const void *data, size_t length) {
         if (written <= 0) {
             return false;
         }
+        // Avanca ate ao primeiro byte que ainda falta enviar.
         bytes += written;
         length -= (size_t)written;
     }
@@ -56,6 +59,7 @@ int listen_tcp(unsigned short port) {
         .sin_port = htons(port),
         .sin_addr.s_addr = htonl(INADDR_ANY)
     };
+    // O bind reserva a porta local e o listen permite receber ligacoes.
     if (bind(listener, (const struct sockaddr *)&address, sizeof(address)) != 0 ||
         listen(listener, SOMAXCONN) != 0) {
         int listen_error = errno;
@@ -68,6 +72,7 @@ int listen_tcp(unsigned short port) {
 }
 
 int accept_tcp(int listener) {
+    // O accept devolve um socket novo. O listener fica para as ligacoes seguintes.
     int fd = accept(listener, NULL, NULL);
     if (fd >= 0) {
         set_timeouts(fd);
