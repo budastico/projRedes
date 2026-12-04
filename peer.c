@@ -261,8 +261,7 @@ static const Version *choose_version(const struct VersionList *list) {
         return &list->versions[0];
     }
 
-    print_versions(list);
-    printf("Escreve o UID da versao que queres descarregar (Enter cancela): ");
+    printf("Escreve o UID da versao que pretende descarregar: ");
     // A pergunta nao acaba em '\n'. Forca a escrita antes de esperar pelo UID.
     fflush(stdout);
 
